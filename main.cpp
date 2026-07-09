@@ -104,9 +104,6 @@ private:
 
 		_cchatwindow = _this;
 
-		addClientMessage(0xD3D8DB00, "PingAmplifier 2.0 loaded. Use /setampl <value> for configure the amplifier.");
-		addClientMessage(0xD3D8DB00, "https://gist.github.com/urShadow/57bb550b97ff0ebbf7ebab0ff51a73b7");
-
 		addClientMessage(dwColor, szStr);
 	}
 
@@ -115,7 +112,12 @@ private:
 	{
 		m::hook::raii scope(*_hook_bitstream__write_bits);
 
-		m::pointer(reinterpret_cast<m::address_t>(input)).field<unsigned int>(0) -= _amplification;
+		unsigned int temp = 0;
+		if (input && numberOfBitsToWrite == 32)
+		{
+			temp = *reinterpret_cast<const unsigned int*>(input) - _amplification;
+			input = reinterpret_cast<const unsigned char*>(&temp);
+		}
 
 		return m::call_function<m::calling_convention::thiscall>(
 			_hook_bitstream__write_bits->get_original_addr(),
@@ -124,13 +126,18 @@ private:
 
 	static void cmd_setampl(const char *param)
 	{
+		if (!param || !*param)
+		{
+			addClientMessage(0xD3D8DB00, "Usage: /setampl [value]");
+			return;
+		}
 		try
 		{
 			_amplification = stoi(param);
 
 			addClientMessage(0xD3D8DB00, (string("[PingAmplifier] Amplification set to ") + param).c_str());
 		}
-		catch (std::exception &e)
+		catch (const std::exception &e)
 		{
 			addClientMessage(0xD3D8DB00, e.what());
 		}
