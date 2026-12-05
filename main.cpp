@@ -46,8 +46,10 @@ class PingAmplifier
 {
 public:
 
-	static bool Init()
+	static bool Init(HMODULE self)
 	{
+		initConfigPath(self);
+
 		if (auto addr = reinterpret_cast<m::address_t>(GetProcAddress(GetModuleHandleA("User32.dll"), "TranslateMessage")))
 		{
 			_hook_translate_message = make_shared<m::hook>(addr, m::get_func_addr(&HOOK_TranslateMessage));
@@ -82,6 +84,8 @@ private:
 
 	static void installHooks(m::address_t module)
 	{
+		loadConfig();
+
 		const SampVersion *version = detectVersion(module);
 
 		if (version)
@@ -222,12 +226,72 @@ private:
 		{
 			_amplification = stoi(param);
 
-			addClientMessage(0xD3D8DB00, (string("[PingAmplifier] Amplification set to ") + param).c_str());
+			string message = "[PingAmplifier] Amplification set to " + to_string(_amplification);
+			if (!saveConfig())
+				message += " (could not save " + _config_path + ")";
+
+			addClientMessage(0xD3D8DB00, message.c_str());
 		}
 		catch (const std::exception &e)
 		{
 			addClientMessage(0xD3D8DB00, e.what());
 		}
+	}
+
+	// The settings live in an INI file next to the .asi, with the same name:
+	// PingAmplifier.asi -> PingAmplifier.ini
+	//
+	//   [PingAmplifier]
+	//   Amplification=0
+	static void initConfigPath(HMODULE self)
+	{
+		char path[MAX_PATH]{};
+		DWORD length = GetModuleFileNameA(self, path, MAX_PATH);
+		if (length == 0 || length >= MAX_PATH)
+			return;
+
+		_config_path.assign(path, length);
+
+		size_t slash = _config_path.find_last_of("\\/");
+		size_t dot = _config_path.find_last_of('.');
+		if (dot != string::npos && (slash == string::npos || dot > slash))
+			_config_path.erase(dot);
+
+		_config_path += ".ini";
+	}
+
+	static void loadConfig()
+	{
+		if (_config_path.empty())
+			return;
+
+		char value[32]{};
+		GetPrivateProfileStringA(kConfigSection, kConfigKey, "", value, sizeof(value), _config_path.c_str());
+
+		try
+		{
+			if (*value)
+			{
+				_amplification = stoi(value);
+				return;
+			}
+		}
+		catch (const std::exception &)
+		{
+		}
+
+		// Missing file, missing key or a bad value: write the current value
+		// so the file exists and can be edited by hand.
+		saveConfig();
+	}
+
+	static bool saveConfig()
+	{
+		if (_config_path.empty())
+			return false;
+
+		return WritePrivateProfileStringA(kConfigSection, kConfigKey,
+			to_string(_amplification).c_str(), _config_path.c_str()) != FALSE;
 	}
 
 	static void addClientMessage(DWORD dwColor, const char *szStr)
@@ -249,6 +313,10 @@ private:
 	static void *_cchatwindow;
 	static int _amplification;
 	static string _pending_warning;
+	static string _config_path;
+
+	static constexpr const char *kConfigSection = "PingAmplifier";
+	static constexpr const char *kConfigKey = "Amplification";
 };
 
 shared_ptr<m::hook>
@@ -260,11 +328,12 @@ PingAmplifier::_hook_bitstream__write_bits;
 void *PingAmplifier::_cchatwindow{};
 int PingAmplifier::_amplification{};
 string PingAmplifier::_pending_warning;
+string PingAmplifier::_config_path;
 
 BOOL APIENTRY DllMain(HMODULE hModule, DWORD dwReasonForCall, LPVOID lpReserved)
 {
 	if (dwReasonForCall == DLL_PROCESS_ATTACH)
-		return PingAmplifier::Init();
+		return PingAmplifier::Init(hModule);
 
 	return TRUE;
 }
