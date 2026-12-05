@@ -4,12 +4,43 @@ by urShadow
 2016
 */
 
+#include <cstring>
 #include <string>
 
 #include "lib/urmem.hpp"
 
 using namespace std;
 using m = urmem;
+
+// Every supported samp.dll is identified by its PE entry point RVA.
+// All other values are RVAs (offsets from the samp.dll base).
+struct SampVersion
+{
+	const char *name;
+	DWORD entry_point;
+	DWORD add_client_message; // CChatWindow::AddClientMessage
+	DWORD add_cmd_proc;       // CCmdWindow::AddCmdProc
+	DWORD write_bits_call;    // call BitStream::WriteBits for the echoed ping time in ID_CONNECTED_PONG
+};
+
+static const SampVersion kSampVersions[] = {
+	{ "0.3.7-R1",   0x31DF13, 0x645A0, 0x65AD0, 0x3E555 },
+	{ "0.3.7-R2",   0x3195DD, 0x64670, 0x65BA0, 0x3E635 },
+	{ "0.3.7-R3",   0x0CC490, 0x679F0, 0x69000, 0x41905 },
+	{ "0.3.7-R3-1", 0x0CC4D0, 0x679F0, 0x69000, 0x41905 },
+	{ "0.3.7-R4",   0x0CBCB0, 0x68130, 0x69730, 0x41FF5 },
+	{ "0.3.7-R5",   0x0CBC90, 0x68170, 0x69770, 0x42045 },
+	{ "0.3.DL",     0x0FDB60, 0x67BE0, 0x691B0, 0x41B05 },
+};
+
+// Byte patterns expected at each address; checked before hooking so a
+// mismatched table entry never patches the wrong code.
+static const char kSigAddClientMessage[] = "\x56\x8B\x74\x24\x0C\x8B\xC6\x57\x8B\xF9";
+static const char kMaskAddClientMessage[] = "xxxxxxxxxx";
+static const char kSigAddCmdProc[] = "\x57\x8B\xB9\x00\x00\x00\x00\x81\xFF";
+static const char kMaskAddCmdProc[] = "xxx????xx";
+static const char kSigWriteBitsCall[] = "\xE8\x00\x00\x00\x00\xE8\x00\x00\x00\x00\x8B\xF8\x89\x7C\x24\x20";
+static const char kMaskWriteBitsCall[] = "x????x????xxxxxx";
 
 class PingAmplifier
 {
@@ -39,43 +70,7 @@ private:
 
 		if (auto module = reinterpret_cast<m::address_t>(GetModuleHandleA("samp.dll")))
 		{
-			m::sig_scanner scanner;
-
-			if (scanner.init(module))
-			{
-				m::address_t
-					addr_add_client_message{},
-					addr_add_cmd_proc{},
-					add_write_bits{};
-
-				if (
-					scanner.find("\x56\x8B\x74\x24\x0C\x8B\xC6\x57\x8B\xF9",
-						"xxxxxxxxxx",
-						addr_add_client_message)
-					&&
-					scanner.find("\x57\x8B\xB9\x00\x00\x00\x00\x81\xFF",
-						"xxx????xx",
-						addr_add_cmd_proc)
-					&&
-					scanner.find("\xE8\x00\x00\x00\x00\xE8\x00\x00\x00\x00\x8B\xF8\x89\x7C\x24\x20",
-						"x????x????xxxxxx",
-						add_write_bits)
-					)
-				{
-					_hook_cchatwindow__add_client_message = make_shared<m::hook>(
-						addr_add_client_message,
-						m::get_func_addr(&HOOK_CChatWindow__AddClientMessage));
-
-					_hook_ccmdwindow__add_cmd_proc = make_shared<m::hook>(
-						addr_add_cmd_proc,
-						m::get_func_addr(&HOOK_CCmdWindow__AddCmdProc));
-
-					_hook_bitstream__write_bits = make_shared<m::hook>(
-						add_write_bits,
-						m::get_func_addr(&HOOK_BitStream__WriteBits),
-						m::hook::type::call);
-				}
-			}
+			installHooks(module);
 
 			return result;
 		}
@@ -83,6 +78,92 @@ private:
 		_hook_translate_message->enable();
 
 		return result;
+	}
+
+	static void installHooks(m::address_t module)
+	{
+		const SampVersion *version = detectVersion(module);
+
+		if (version)
+		{
+			const m::address_t
+				addr_add_client_message = module + version->add_client_message,
+				addr_add_cmd_proc = module + version->add_cmd_proc,
+				addr_write_bits_call = module + version->write_bits_call;
+
+			if (matches(addr_add_client_message, kSigAddClientMessage, kMaskAddClientMessage) &&
+				matches(addr_add_cmd_proc, kSigAddCmdProc, kMaskAddCmdProc) &&
+				matches(addr_write_bits_call, kSigWriteBitsCall, kMaskWriteBitsCall))
+			{
+				_hook_cchatwindow__add_client_message = make_shared<m::hook>(
+					addr_add_client_message,
+					m::get_func_addr(&HOOK_CChatWindow__AddClientMessage));
+
+				_hook_ccmdwindow__add_cmd_proc = make_shared<m::hook>(
+					addr_add_cmd_proc,
+					m::get_func_addr(&HOOK_CCmdWindow__AddCmdProc));
+
+				_hook_bitstream__write_bits = make_shared<m::hook>(
+					addr_write_bits_call,
+					m::get_func_addr(&HOOK_BitStream__WriteBits),
+					m::hook::type::call);
+
+				return;
+			}
+
+			_pending_warning = string("[PingAmplifier] samp.dll ") + version->name +
+				" does not match the expected code. PingAmplifier is disabled.";
+		}
+		else
+		{
+			_pending_warning = "[PingAmplifier] Unsupported samp.dll version. PingAmplifier is disabled.";
+		}
+
+		// Hook only the chat so the warning can be shown; the ping and the
+		// command hooks stay off. The chat function is identical in every
+		// known version, so it is located by its pattern here.
+		m::sig_scanner scanner;
+		m::address_t addr_add_client_message{};
+
+		if (scanner.init(module) &&
+			scanner.find(kSigAddClientMessage, kMaskAddClientMessage, addr_add_client_message))
+		{
+			_hook_cchatwindow__add_client_message = make_shared<m::hook>(
+				addr_add_client_message,
+				m::get_func_addr(&HOOK_CChatWindow__AddClientMessage));
+		}
+	}
+
+	static const SampVersion *detectVersion(m::address_t module)
+	{
+		auto dos = reinterpret_cast<const IMAGE_DOS_HEADER *>(module);
+		if (dos->e_magic != IMAGE_DOS_SIGNATURE)
+			return nullptr;
+
+		auto nt = reinterpret_cast<const IMAGE_NT_HEADERS *>(module + dos->e_lfanew);
+		if (nt->Signature != IMAGE_NT_SIGNATURE)
+			return nullptr;
+
+		for (const auto &version : kSampVersions)
+		{
+			if (version.entry_point == nt->OptionalHeader.AddressOfEntryPoint)
+				return &version;
+		}
+
+		return nullptr;
+	}
+
+	static bool matches(m::address_t addr, const char *pattern, const char *mask)
+	{
+		auto bytes = reinterpret_cast<const unsigned char *>(addr);
+
+		for (size_t i = 0; mask[i]; ++i)
+		{
+			if (mask[i] == 'x' && bytes[i] != static_cast<unsigned char>(pattern[i]))
+				return false;
+		}
+
+		return true;
 	}
 
 	static void __thiscall HOOK_CCmdWindow__AddCmdProc(void *_this, const char *szCmdName, void *cmdHandler)
@@ -105,6 +186,12 @@ private:
 		_cchatwindow = _this;
 
 		addClientMessage(dwColor, szStr);
+
+		if (!_pending_warning.empty())
+		{
+			addClientMessage(0xD3D8DB00, _pending_warning.c_str());
+			_pending_warning.clear();
+		}
 	}
 
 	static void __thiscall HOOK_BitStream__WriteBits(void *_this, const unsigned char *input,
@@ -161,6 +248,7 @@ private:
 
 	static void *_cchatwindow;
 	static int _amplification;
+	static string _pending_warning;
 };
 
 shared_ptr<m::hook>
@@ -171,6 +259,7 @@ PingAmplifier::_hook_bitstream__write_bits;
 
 void *PingAmplifier::_cchatwindow{};
 int PingAmplifier::_amplification{};
+string PingAmplifier::_pending_warning;
 
 BOOL APIENTRY DllMain(HMODULE hModule, DWORD dwReasonForCall, LPVOID lpReserved)
 {
